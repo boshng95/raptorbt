@@ -201,16 +201,36 @@ impl Twin for SignalLine {
     }
 }
 
-/// TA-Lib's Hilbert-transform constants in MAMA.
-const MAMA_A: f64 = 0.0962;
-const MAMA_B: f64 = 0.5769;
+/// TA-Lib's Hilbert-transform constants.
+const HT_A: f64 = 0.0962;
+const HT_B: f64 = 0.5769;
 /// TA-Lib's lookback for MAMA: 32, its unstable period being 0.
 const MAMA_LOOKBACK: usize = 32;
 /// What is left of the lead-in's start in FAMA (`_MAMA_RESIDUAL`).
 const MAMA_RESIDUAL: f64 = 1e-8;
+/// TA-Lib's lookback for HT_TRENDLINE and HT_SINE: 63, their unstable period
+/// being 0.
+const HILBERT_LOOKBACK: usize = 63;
+/// TA-Lib's `SMOOTH_PRICE_SIZE`: the longest dominant cycle, in bars.
+const CYCLE_BARS: usize = 50;
 
-/// One of MAMA's four Hilbert transforms for bars of one parity: three
-/// buffered terms, its previous term and its previous input.
+extern "C" {
+    /// The C library's `sin`, which `math.sin` calls.
+    #[link_name = "sin"]
+    fn c_sin(x: f64) -> f64;
+    /// The C library's `sincos`, which TA-Lib's DFT compiles to.
+    #[link_name = "sincos"]
+    fn c_sincos(x: f64, sin: *mut f64, cos: *mut f64);
+}
+
+/// `math.sin`.
+fn sin(x: f64) -> f64 {
+    // SAFETY: `sin` is a pure function of a double.
+    unsafe { c_sin(std::hint::black_box(x)) }
+}
+
+/// One of the four Hilbert transforms for bars of one parity: three buffered
+/// terms, its previous term and its previous input.
 #[derive(Clone, Copy, Default)]
 struct Hilbert {
     buffer: [f64; 3],
@@ -221,30 +241,38 @@ struct Hilbert {
 impl Hilbert {
     /// TA-Lib's `DO_HILBERT_TRANSFORM`, operation for operation.
     fn transform(&mut self, index: usize, input: f64, adjusted: f64) -> f64 {
-        let term = MAMA_A * input;
+        let term = HT_A * input;
         let mut value = -self.buffer[index];
         self.buffer[index] = term;
         value += term;
         value -= self.previous;
-        self.previous = MAMA_B * self.previous_input;
+        self.previous = HT_B * self.previous_input;
         value += self.previous;
         self.previous_input = input;
         value * adjusted
     }
 }
 
-/// The engine's `MESAAdaptiveMovingAverage` (`src/indicators/talib_indicators.py`):
-/// TA-Lib's `MAMA` (`ta_MAMA.c`, 0.6.4) as a state machine, run over a
-/// lead-in of its first close repeated so both averages start at the price,
-/// and ready once TA-Lib's lookback has passed. Its readings are TA-Lib's
-/// over the lead-in and the whole series.
-struct Mama {
-    fast_limit: f64,
-    slow_limit: f64,
+/// What a step of the loop hands on, from the bar its transforms start on.
+struct Measured {
+    /// The four-bar weighted mean of the close.
+    smoothed: f64,
+    /// I1 (the detrender three bars back) and Q1, the phasor MAMA reads.
+    i1: f64,
+    q1: f64,
+    /// The period, updated on this bar.
+    period: f64,
+}
+
+/// The loop TA-Lib's MAMA, HT_TRENDLINE and HT_SINE share: the price smoother
+/// (`DO_PRICE_WMA`), the Hilbert transforms and the period they measure, as
+/// the engine's `MESAAdaptiveMovingAverage._step` and `_DominantCycle._cycle`
+/// run it. The transforms start on bar `start`: MAMA warms the smoother 9
+/// bars, the others 34.
+struct HilbertLoop {
+    start: usize,
     rad2deg: f64,
-    lead_in: usize,
-    count: usize,
-    /// The step's index in the lead-in and series: TA-Lib's `today`.
+    /// The step's index: TA-Lib's `today`.
     today: usize,
     /// The last three closes, newest first.
     closes: [f64; 3],
@@ -257,28 +285,19 @@ struct Mama {
     prev_q2: f64,
     re: f64,
     im: f64,
-    mama: f64,
-    fama: f64,
     i1_odd2: f64,
     i1_odd3: f64,
     i1_even2: f64,
     i1_even3: f64,
-    prev_phase: f64,
     /// Detrender, Q1, jI and jQ, for even bars and then odd ones.
     hilbert: [[Hilbert; 4]; 2],
-    value: f64,
-    fama_value: f64,
 }
 
-impl Mama {
-    fn new(fast_limit: f64, slow_limit: f64) -> Self {
-        let lead = (MAMA_RESIDUAL.ln() / (1.0 - fast_limit / 2.0).ln()).ceil() as usize;
-        Mama {
-            fast_limit,
-            slow_limit,
+impl HilbertLoop {
+    fn new(warm: usize) -> Self {
+        HilbertLoop {
+            start: 3 + warm,
             rad2deg: 180.0 / (4.0 * 1.0f64.atan()),
-            lead_in: MAMA_LOOKBACK + lead,
-            count: 0,
             today: 0,
             closes: [0.0; 3],
             wma_sub: 0.0,
@@ -290,25 +309,21 @@ impl Mama {
             prev_q2: 0.0,
             re: 0.0,
             im: 0.0,
-            mama: 0.0,
-            fama: 0.0,
             i1_odd2: 0.0,
             i1_odd3: 0.0,
             i1_even2: 0.0,
             i1_even3: 0.0,
-            prev_phase: 0.0,
             hilbert: [[Hilbert::default(); 4]; 2],
-            value: 0.0,
-            fama_value: 0.0,
         }
     }
 
-    /// One close through TA-Lib's loop: the price smoother's start, its
-    /// first nine bars, then the transforms and the averages.
+    /// One close through the loop: the price smoother's start, its warm-up,
+    /// then the transforms and the period.
     #[allow(clippy::manual_clamp)]
-    fn step(&mut self, price: f64) {
+    fn step(&mut self, price: f64) -> Option<Measured> {
         let today = self.today;
-        if today >= 12 {
+        let mut measured = None;
+        if today >= self.start {
             let adjusted = 0.075 * self.period + 0.54;
             let smoothed = self.smooth(price);
             let odd = today & 1;
@@ -329,28 +344,12 @@ impl Mama {
             }
             let q2 = 0.2 * (q1 + ji) + 0.8 * self.prev_q2;
             let i2 = 0.2 * (i1 - jq) + 0.8 * self.prev_i2;
-            let phase = if i1 != 0.0 { (q1 / i1).atan() * self.rad2deg } else { 0.0 };
-            let mut delta = self.prev_phase - phase;
-            self.prev_phase = phase;
-            if delta < 1.0 {
-                delta = 1.0;
-            }
-            // Comparisons, as TA-Lib's: `max` and `clamp` would treat a NaN
-            // differently.
-            let mut alpha = self.fast_limit;
-            if delta > 1.0 {
-                alpha = self.fast_limit / delta;
-                if alpha < self.slow_limit {
-                    alpha = self.slow_limit;
-                }
-            }
-            self.mama = alpha * price + (1.0 - alpha) * self.mama;
-            alpha *= 0.5;
-            self.fama = alpha * self.mama + (1.0 - alpha) * self.fama;
             self.re = 0.2 * (i2 * self.prev_i2 + q2 * self.prev_q2) + 0.8 * self.re;
             self.im = 0.2 * (i2 * self.prev_q2 - q2 * self.prev_i2) + 0.8 * self.im;
             self.prev_q2 = q2;
             self.prev_i2 = i2;
+            // Comparisons, as TA-Lib's: `max` and `clamp` would treat a NaN
+            // differently.
             let old = self.period;
             let mut period = old;
             if self.im != 0.0 && self.re != 0.0 {
@@ -368,6 +367,7 @@ impl Mama {
                 period = 50.0;
             }
             self.period = 0.2 * period + 0.8 * old;
+            measured = Some(Measured { smoothed, i1, q1, period: self.period });
         } else if today >= 3 {
             self.smooth(price);
         } else if today == 0 {
@@ -383,6 +383,7 @@ impl Mama {
         }
         self.closes = [price, self.closes[0], self.closes[1]];
         self.today = today + 1;
+        measured
     }
 
     /// TA-Lib's `DO_PRICE_WMA`: the four-bar weighted mean of the close.
@@ -394,6 +395,65 @@ impl Mama {
         let smoothed = self.wma_sum * 0.1;
         self.wma_sum -= self.wma_sub;
         smoothed
+    }
+}
+
+/// The engine's `MESAAdaptiveMovingAverage` (`src/indicators/talib_indicators.py`):
+/// TA-Lib's `MAMA` (`ta_MAMA.c`, 0.6.4) as a state machine, run over a
+/// lead-in of its first close repeated so both averages start at the price,
+/// and ready once TA-Lib's lookback has passed. Its readings are TA-Lib's
+/// over the lead-in and the whole series.
+struct Mama {
+    fast_limit: f64,
+    slow_limit: f64,
+    lead_in: usize,
+    count: usize,
+    cycle: HilbertLoop,
+    mama: f64,
+    fama: f64,
+    prev_phase: f64,
+    value: f64,
+    fama_value: f64,
+}
+
+impl Mama {
+    fn new(fast_limit: f64, slow_limit: f64) -> Self {
+        let lead = (MAMA_RESIDUAL.ln() / (1.0 - fast_limit / 2.0).ln()).ceil() as usize;
+        Mama {
+            fast_limit,
+            slow_limit,
+            lead_in: MAMA_LOOKBACK + lead,
+            count: 0,
+            cycle: HilbertLoop::new(9),
+            mama: 0.0,
+            fama: 0.0,
+            prev_phase: 0.0,
+            value: 0.0,
+            fama_value: 0.0,
+        }
+    }
+
+    /// One close through TA-Lib's loop, then the phase and both averages.
+    fn step(&mut self, price: f64) {
+        let Some(Measured { i1, q1, .. }) = self.cycle.step(price) else {
+            return;
+        };
+        let phase = if i1 != 0.0 { (q1 / i1).atan() * self.cycle.rad2deg } else { 0.0 };
+        let mut delta = self.prev_phase - phase;
+        self.prev_phase = phase;
+        if delta < 1.0 {
+            delta = 1.0;
+        }
+        let mut alpha = self.fast_limit;
+        if delta > 1.0 {
+            alpha = self.fast_limit / delta;
+            if alpha < self.slow_limit {
+                alpha = self.slow_limit;
+            }
+        }
+        self.mama = alpha * price + (1.0 - alpha) * self.mama;
+        alpha *= 0.5;
+        self.fama = alpha * self.mama + (1.0 - alpha) * self.fama;
     }
 }
 
@@ -424,6 +484,184 @@ impl Twin for Mama {
     fn read(&self, out: &mut [f64]) {
         out[0] = self.fama_value;
         out[1] = self.value;
+    }
+}
+
+/// The newest `CYCLE_BARS` values, newest first: each written at `cursor`
+/// and `cursor + CYCLE_BARS`.
+struct Recent {
+    values: [f64; 2 * CYCLE_BARS],
+    cursor: usize,
+}
+
+impl Recent {
+    fn new() -> Self {
+        Recent { values: [0.0; 2 * CYCLE_BARS], cursor: 0 }
+    }
+
+    fn push(&mut self, value: f64) {
+        self.cursor = if self.cursor == 0 { CYCLE_BARS - 1 } else { self.cursor - 1 };
+        self.values[self.cursor] = value;
+        self.values[self.cursor + CYCLE_BARS] = value;
+    }
+
+    /// The newest `count`, newest first.
+    fn newest(&self, count: usize) -> &[f64] {
+        &self.values[self.cursor..self.cursor + count.min(CYCLE_BARS)]
+    }
+}
+
+/// The dominant cycle in whole bars, as TA-Lib's `(int)` truncates it; a NaN
+/// is none, as on x86-64.
+fn cycle_bars(smooth_period: f64) -> usize {
+    (smooth_period + 0.5) as usize
+}
+
+/// The engine's `HilbertTrendline`: TA-Lib's `HT_TRENDLINE`
+/// (`ta_HT_TRENDLINE.c`, 0.6.4) as a state machine, its readings TA-Lib's
+/// over the whole series from its 64th bar.
+struct HilbertTrendline {
+    cycle: HilbertLoop,
+    smooth_period: f64,
+    closes: Recent,
+    /// The mean close over the cycle on the last three bars, newest first.
+    trend: [f64; 3],
+    value: f64,
+}
+
+impl Twin for HilbertTrendline {
+    fn update(&mut self, bar: &Bar) -> Step {
+        self.closes.push(bar.close);
+        let Some(measured) = self.cycle.step(bar.close) else {
+            return Ok(());
+        };
+        self.smooth_period = 0.33 * measured.period + 0.67 * self.smooth_period;
+        let bars = cycle_bars(self.smooth_period);
+        // Added newest first, as TA-Lib adds them.
+        let mut mean = 0.0;
+        for &close in self.closes.newest(bars) {
+            mean += close;
+        }
+        if bars > 0 {
+            mean /= bars as f64;
+        }
+        let [trend1, trend2, trend3] = self.trend;
+        self.trend = [mean, trend1, trend2];
+        if self.cycle.today > HILBERT_LOOKBACK {
+            self.value = (4.0 * mean + 3.0 * trend1 + 2.0 * trend2 + trend3) / 10.0;
+        }
+        Ok(())
+    }
+
+    fn initialized(&self) -> bool {
+        self.cycle.today > HILBERT_LOOKBACK
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        &["value"]
+    }
+
+    fn read(&self, out: &mut [f64]) {
+        out[0] = self.value;
+    }
+}
+
+/// The sines and cosines of the angles HT_SINE's DFT turns through over a
+/// cycle of each length up to `CYCLE_BARS`, a cycle of `n` bars at
+/// `n * (n - 1) / 2`: from C's `sincos`, as TA-Lib's compiled loop and the
+/// engine's `_TURNS` take them.
+fn turns() -> &'static [(f64, f64)] {
+    static TURNS: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    TURNS.get_or_init(|| {
+        let two_pi = 1.0f64.atan() * 8.0;
+        let mut turns = Vec::with_capacity(CYCLE_BARS * (CYCLE_BARS + 1) / 2);
+        for n in 1..=CYCLE_BARS {
+            for i in 0..n {
+                let (mut sine, mut cosine) = (0.0, 0.0);
+                // SAFETY: `sincos` writes the two doubles it is pointed at.
+                unsafe {
+                    c_sincos(
+                        std::hint::black_box((i as f64 * two_pi) / n as f64),
+                        &mut sine,
+                        &mut cosine,
+                    )
+                };
+                turns.push((sine, cosine));
+            }
+        }
+        turns
+    })
+}
+
+/// The engine's `HilbertSineWave`: TA-Lib's `HT_SINE` (`ta_HT_SINE.c`,
+/// 0.6.4) as a state machine, its readings TA-Lib's over the whole series
+/// from its 64th bar.
+struct HilbertSineWave {
+    cycle: HilbertLoop,
+    smooth_period: f64,
+    /// The smoothed prices, from the transforms' first bar on.
+    smoothed: Recent,
+    /// The dominant cycle's phase in degrees.
+    phase: f64,
+    turns: &'static [(f64, f64)],
+    deg2rad: f64,
+    sine: f64,
+    lead_sine: f64,
+}
+
+impl Twin for HilbertSineWave {
+    fn update(&mut self, bar: &Bar) -> Step {
+        let Some(measured) = self.cycle.step(bar.close) else {
+            return Ok(());
+        };
+        self.smooth_period = 0.33 * measured.period + 0.67 * self.smooth_period;
+        self.smoothed.push(measured.smoothed);
+        let bars = cycle_bars(self.smooth_period).min(CYCLE_BARS);
+        let offset = bars * bars.saturating_sub(1) / 2;
+        let (mut real, mut imag) = (0.0, 0.0);
+        for (&(sine, cosine), &price) in
+            self.turns[offset..offset + bars].iter().zip(self.smoothed.newest(bars))
+        {
+            real += sine * price;
+            imag += cosine * price;
+        }
+        let rad2deg = self.cycle.rad2deg;
+        let size = imag.abs();
+        if size > 0.0 {
+            self.phase = (real / imag).atan() * rad2deg;
+        } else if size <= 0.01 {
+            if real < 0.0 {
+                self.phase -= 90.0;
+            } else if real > 0.0 {
+                self.phase += 90.0;
+            }
+        }
+        self.phase += 90.0;
+        self.phase += 360.0 / self.smooth_period;
+        if imag < 0.0 {
+            self.phase += 180.0;
+        }
+        if self.phase > 315.0 {
+            self.phase -= 360.0;
+        }
+        if self.cycle.today > HILBERT_LOOKBACK {
+            self.sine = sin(self.phase * self.deg2rad);
+            self.lead_sine = sin((self.phase + 45.0) * self.deg2rad);
+        }
+        Ok(())
+    }
+
+    fn initialized(&self) -> bool {
+        self.cycle.today > HILBERT_LOOKBACK
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        &["lead_sine", "sine"]
+    }
+
+    fn read(&self, out: &mut [f64]) {
+        out[0] = self.lead_sine;
+        out[1] = self.sine;
     }
 }
 
@@ -499,6 +737,23 @@ pub(super) fn build(kind: &str, params: &Params) -> Option<Result<Box<dyn Twin>,
             require(0.01 <= slow && slow < fast && fast <= 0.99, "limits the constructor refuses")?;
             boxed(Mama::new(fast, slow))
         })(),
+        "HilbertTrendline" => boxed(HilbertTrendline {
+            cycle: HilbertLoop::new(34),
+            smooth_period: 0.0,
+            closes: Recent::new(),
+            trend: [0.0; 3],
+            value: 0.0,
+        }),
+        "HilbertSineWave" => boxed(HilbertSineWave {
+            cycle: HilbertLoop::new(34),
+            smooth_period: 0.0,
+            smoothed: Recent::new(),
+            phase: 0.0,
+            turns: turns(),
+            deg2rad: 1.0 / (45.0 / 1.0f64.atan()),
+            sine: 0.0,
+            lead_sine: 0.0,
+        }),
         _ => return None,
     };
     Some(built)

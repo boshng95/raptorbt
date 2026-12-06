@@ -96,6 +96,17 @@ branch.
   for operation, with TA-Lib's explicit comparisons kept where `max` or
   `clamp` would treat a NaN differently. It walks at 55 ns a bar, where the
   windowed indicator took 19 us, and passes the probe at every setting tried.
+- **`HilbertTrendline` and `HilbertSineWave` have twins.** The project runs
+  TA-Lib's `HT_TRENDLINE` and `HT_SINE` loops as state machines too, so
+  their readings are TA-Lib's over the whole series. The twins transcribe
+  the same loops, and MAMA now shares their price smoother, Hilbert
+  transforms and period (`HilbertLoop`); only the warm-up differs, 9 bars
+  for MAMA and 34 for the others. HT_SINE's DFT reads a table of the
+  angles' sines and cosines from C's `sincos`, which TA-Lib's compiled loop
+  calls and which rounds 7 of the 1275 angles a unit apart from `sin` on
+  glibc 2.35; its outputs come from C's `sin`, as `math.sin`'s do. The
+  twins walk at 48 and 97 ns a bar, where the windowed indicators took 18
+  and 152 us, and MAMA's walks at 45.
 - **`PortfolioSession.run_until(ts_ns)` exposes event-aware incremental
   replay.** It applies scheduled items strictly before the boundary, returns
   after the first event-producing batch, and leaves same-timestamp siblings
