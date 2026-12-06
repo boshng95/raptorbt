@@ -201,6 +201,232 @@ impl Twin for SignalLine {
     }
 }
 
+/// TA-Lib's Hilbert-transform constants in MAMA.
+const MAMA_A: f64 = 0.0962;
+const MAMA_B: f64 = 0.5769;
+/// TA-Lib's lookback for MAMA: 32, its unstable period being 0.
+const MAMA_LOOKBACK: usize = 32;
+/// What is left of the lead-in's start in FAMA (`_MAMA_RESIDUAL`).
+const MAMA_RESIDUAL: f64 = 1e-8;
+
+/// One of MAMA's four Hilbert transforms for bars of one parity: three
+/// buffered terms, its previous term and its previous input.
+#[derive(Clone, Copy, Default)]
+struct Hilbert {
+    buffer: [f64; 3],
+    previous: f64,
+    previous_input: f64,
+}
+
+impl Hilbert {
+    /// TA-Lib's `DO_HILBERT_TRANSFORM`, operation for operation.
+    fn transform(&mut self, index: usize, input: f64, adjusted: f64) -> f64 {
+        let term = MAMA_A * input;
+        let mut value = -self.buffer[index];
+        self.buffer[index] = term;
+        value += term;
+        value -= self.previous;
+        self.previous = MAMA_B * self.previous_input;
+        value += self.previous;
+        self.previous_input = input;
+        value * adjusted
+    }
+}
+
+/// The engine's `MESAAdaptiveMovingAverage` (`src/indicators/talib_indicators.py`):
+/// TA-Lib's `MAMA` (`ta_MAMA.c`, 0.6.4) as a state machine, run over a
+/// lead-in of its first close repeated so both averages start at the price,
+/// and ready once TA-Lib's lookback has passed. Its readings are TA-Lib's
+/// over the lead-in and the whole series.
+struct Mama {
+    fast_limit: f64,
+    slow_limit: f64,
+    rad2deg: f64,
+    lead_in: usize,
+    count: usize,
+    /// The step's index in the lead-in and series: TA-Lib's `today`.
+    today: usize,
+    /// The last three closes, newest first.
+    closes: [f64; 3],
+    wma_sub: f64,
+    wma_sum: f64,
+    trailing: f64,
+    index: usize,
+    period: f64,
+    prev_i2: f64,
+    prev_q2: f64,
+    re: f64,
+    im: f64,
+    mama: f64,
+    fama: f64,
+    i1_odd2: f64,
+    i1_odd3: f64,
+    i1_even2: f64,
+    i1_even3: f64,
+    prev_phase: f64,
+    /// Detrender, Q1, jI and jQ, for even bars and then odd ones.
+    hilbert: [[Hilbert; 4]; 2],
+    value: f64,
+    fama_value: f64,
+}
+
+impl Mama {
+    fn new(fast_limit: f64, slow_limit: f64) -> Self {
+        let lead = (MAMA_RESIDUAL.ln() / (1.0 - fast_limit / 2.0).ln()).ceil() as usize;
+        Mama {
+            fast_limit,
+            slow_limit,
+            rad2deg: 180.0 / (4.0 * 1.0f64.atan()),
+            lead_in: MAMA_LOOKBACK + lead,
+            count: 0,
+            today: 0,
+            closes: [0.0; 3],
+            wma_sub: 0.0,
+            wma_sum: 0.0,
+            trailing: 0.0,
+            index: 0,
+            period: 0.0,
+            prev_i2: 0.0,
+            prev_q2: 0.0,
+            re: 0.0,
+            im: 0.0,
+            mama: 0.0,
+            fama: 0.0,
+            i1_odd2: 0.0,
+            i1_odd3: 0.0,
+            i1_even2: 0.0,
+            i1_even3: 0.0,
+            prev_phase: 0.0,
+            hilbert: [[Hilbert::default(); 4]; 2],
+            value: 0.0,
+            fama_value: 0.0,
+        }
+    }
+
+    /// One close through TA-Lib's loop: the price smoother's start, its
+    /// first nine bars, then the transforms and the averages.
+    #[allow(clippy::manual_clamp)]
+    fn step(&mut self, price: f64) {
+        let today = self.today;
+        if today >= 12 {
+            let adjusted = 0.075 * self.period + 0.54;
+            let smoothed = self.smooth(price);
+            let odd = today & 1;
+            let i1 = if odd == 1 { self.i1_odd3 } else { self.i1_even3 };
+            let index = self.index;
+            let [detrender_t, q1_t, ji_t, jq_t] = &mut self.hilbert[odd];
+            let detrender = detrender_t.transform(index, smoothed, adjusted);
+            let q1 = q1_t.transform(index, detrender, adjusted);
+            let ji = ji_t.transform(index, i1, adjusted);
+            let jq = jq_t.transform(index, q1, adjusted);
+            if odd == 1 {
+                self.i1_even3 = self.i1_even2;
+                self.i1_even2 = detrender;
+            } else {
+                self.index = if index == 2 { 0 } else { index + 1 };
+                self.i1_odd3 = self.i1_odd2;
+                self.i1_odd2 = detrender;
+            }
+            let q2 = 0.2 * (q1 + ji) + 0.8 * self.prev_q2;
+            let i2 = 0.2 * (i1 - jq) + 0.8 * self.prev_i2;
+            let phase = if i1 != 0.0 { (q1 / i1).atan() * self.rad2deg } else { 0.0 };
+            let mut delta = self.prev_phase - phase;
+            self.prev_phase = phase;
+            if delta < 1.0 {
+                delta = 1.0;
+            }
+            // Comparisons, as TA-Lib's: `max` and `clamp` would treat a NaN
+            // differently.
+            let mut alpha = self.fast_limit;
+            if delta > 1.0 {
+                alpha = self.fast_limit / delta;
+                if alpha < self.slow_limit {
+                    alpha = self.slow_limit;
+                }
+            }
+            self.mama = alpha * price + (1.0 - alpha) * self.mama;
+            alpha *= 0.5;
+            self.fama = alpha * self.mama + (1.0 - alpha) * self.fama;
+            self.re = 0.2 * (i2 * self.prev_i2 + q2 * self.prev_q2) + 0.8 * self.re;
+            self.im = 0.2 * (i2 * self.prev_q2 - q2 * self.prev_i2) + 0.8 * self.im;
+            self.prev_q2 = q2;
+            self.prev_i2 = i2;
+            let old = self.period;
+            let mut period = old;
+            if self.im != 0.0 && self.re != 0.0 {
+                period = 360.0 / ((self.im / self.re).atan() * self.rad2deg);
+            }
+            if period > 1.5 * old {
+                period = 1.5 * old;
+            }
+            if period < 0.67 * old {
+                period = 0.67 * old;
+            }
+            if period < 6.0 {
+                period = 6.0;
+            } else if period > 50.0 {
+                period = 50.0;
+            }
+            self.period = 0.2 * period + 0.8 * old;
+        } else if today >= 3 {
+            self.smooth(price);
+        } else if today == 0 {
+            self.wma_sub = price;
+            self.wma_sum = price;
+        } else if today == 1 {
+            self.wma_sub += price;
+            self.wma_sum += price * 2.0;
+        } else {
+            self.wma_sub += price;
+            self.wma_sum += price * 3.0;
+            self.trailing = 0.0;
+        }
+        self.closes = [price, self.closes[0], self.closes[1]];
+        self.today = today + 1;
+    }
+
+    /// TA-Lib's `DO_PRICE_WMA`: the four-bar weighted mean of the close.
+    fn smooth(&mut self, price: f64) -> f64 {
+        self.wma_sub += price;
+        self.wma_sub -= self.trailing;
+        self.wma_sum += price * 4.0;
+        self.trailing = self.closes[2];
+        let smoothed = self.wma_sum * 0.1;
+        self.wma_sum -= self.wma_sub;
+        smoothed
+    }
+}
+
+impl Twin for Mama {
+    fn update(&mut self, bar: &Bar) -> Step {
+        if self.count == 0 {
+            for _ in 0..self.lead_in {
+                self.step(bar.close);
+            }
+        }
+        self.step(bar.close);
+        self.count += 1;
+        if self.count > MAMA_LOOKBACK {
+            self.value = self.mama;
+            self.fama_value = self.fama;
+        }
+        Ok(())
+    }
+
+    fn initialized(&self) -> bool {
+        self.count > MAMA_LOOKBACK
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        &["fama", "value"]
+    }
+
+    fn read(&self, out: &mut [f64]) {
+        out[0] = self.fama_value;
+        out[1] = self.value;
+    }
+}
+
 /// The twin of the engine's indicator class *kind*, if it has one here.
 pub(super) fn build(kind: &str, params: &Params) -> Option<Result<Box<dyn Twin>, Declined>> {
     let built = match kind {
@@ -266,6 +492,12 @@ pub(super) fn build(kind: &str, params: &Params) -> Option<Result<Box<dyn Twin>,
                 signal: 0.0,
                 value: 0.0,
             })
+        })(),
+        "MESAAdaptiveMovingAverage" => (|| {
+            let fast = params.float_or("fast_limit", 0.5)?;
+            let slow = params.float_or("slow_limit", 0.05)?;
+            require(0.01 <= slow && slow < fast && fast <= 0.99, "limits the constructor refuses")?;
+            boxed(Mama::new(fast, slow))
         })(),
         _ => return None,
     };

@@ -89,6 +89,13 @@ branch.
   branch more in each, so a sweep keeps the twin's speed. Each still has to
   pass the project's probe (`twins._verdict`) before it is used; both pass
   at every period that turns ready.
+- **`MESAAdaptiveMovingAverage` has a twin.** The project now runs TA-Lib's
+  MAMA loop (`ta_MAMA.c`, 0.6.4) as a state machine, over a lead-in of its
+  first close, instead of re-running TA-Lib over a 512-bar window every bar.
+  The twin is the same transcription (`twins/project.rs`, `Mama`), operation
+  for operation, with TA-Lib's explicit comparisons kept where `max` or
+  `clamp` would treat a NaN differently. It walks at 55 ns a bar, where the
+  windowed indicator took 19 us, and passes the probe at every setting tried.
 - **`PortfolioSession.run_until(ts_ns)` exposes event-aware incremental
   replay.** It applies scheduled items strictly before the boundary, returns
   after the first event-producing batch, and leaves same-timestamp siblings
