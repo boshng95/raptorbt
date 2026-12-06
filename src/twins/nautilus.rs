@@ -509,6 +509,10 @@ impl Twin for Cmo {
     }
 }
 
+/// The project's `VariableIndexDynamicAverage` (`src/indicators/vidya.py`):
+/// Nautilus's, seeded with the price on the bar it turns ready. Nautilus's
+/// starts its average at 0 and steps it by `alpha * cmo_pct`, so it reads
+/// a fraction of the price for many bars after it reports ready.
 struct Vidya {
     count: Count,
     cmo: Cmo,
@@ -522,14 +526,18 @@ impl Twin for Vidya {
         let value = bar.close;
         self.cmo.update(value)?;
         self.cmo_pct = (self.cmo.value / 100.0).abs();
-        if self.count.initialized {
-            self.value =
-                self.alpha * self.cmo_pct * value + (1.0 - self.alpha * self.cmo_pct) * self.value;
+        let was_initialized = self.count.initialized;
+        if was_initialized {
+            let step = self.alpha * self.cmo_pct;
+            self.value = step * value + (1.0 - step) * self.value;
         }
         if !self.count.initialized && self.cmo.initialized {
             self.count.initialized = true;
         }
         self.count.increment();
+        if !was_initialized && self.count.initialized {
+            self.value = value;
+        }
         Ok(())
     }
 
@@ -1183,15 +1191,22 @@ impl Twin for Ichimoku {
     }
 }
 
+/// The project's `Swings` (`src/indicators/swings.py`): Nautilus's, with
+/// `initialized` held back until `period` bars. Nautilus's turns ready once
+/// it has seen any swing high and any swing low, often well inside its first
+/// window. Nautilus's own update re-raises the flag before it reads it, so
+/// holding it back changes nothing inside; `length` and `duration` are read
+/// from the swing state, as the project's properties are, since Nautilus
+/// leaves them unset on the bar the flag goes up.
 struct Swings {
+    period: usize,
+    bars: usize,
     high_inputs: Window,
     low_inputs: Window,
     initialized: bool,
     direction: i64,
     high_price: f64,
     low_price: f64,
-    length: f64,
-    duration: i64,
     since_high: i64,
     since_low: i64,
 }
@@ -1219,13 +1234,12 @@ impl Twin for Swings {
             self.since_high += 1;
             self.since_low += 1;
         }
-        if !self.initialized {
-            if self.high_price != 0.0 && self.low_price != 0.0 {
-                self.initialized = true;
-            }
-        } else {
-            self.length = self.high_price - self.low_price;
-            self.duration = if self.direction == 1 { self.since_low } else { self.since_high };
+        if !self.initialized && self.high_price != 0.0 && self.low_price != 0.0 {
+            self.initialized = true;
+        }
+        self.bars += 1;
+        if self.initialized && self.bars < self.period {
+            self.initialized = false;
         }
         Ok(())
     }
@@ -1239,10 +1253,11 @@ impl Twin for Swings {
     }
 
     fn read(&self, out: &mut [f64]) {
+        let duration = if self.direction == 1 { self.since_low } else { self.since_high };
         out[0] = self.direction as f64;
-        out[1] = self.duration as f64;
+        out[1] = duration as f64;
         out[2] = self.high_price;
-        out[3] = self.length;
+        out[3] = self.high_price - self.low_price;
         out[4] = self.low_price;
         out[5] = self.since_high as f64;
         out[6] = self.since_low as f64;
@@ -1858,14 +1873,14 @@ pub(super) fn build(kind: &str, params: &Params) -> Option<Result<Box<dyn Twin>,
         })(),
         "Swings" => params.period("period").and_then(|p| {
             boxed(Swings {
+                period: p,
+                bars: 0,
                 high_inputs: Window::new(p),
                 low_inputs: Window::new(p),
                 initialized: false,
                 direction: 0,
                 high_price: 0.0,
                 low_price: 0.0,
-                length: 0.0,
-                duration: 0,
                 since_high: 0,
                 since_low: 0,
             })

@@ -79,6 +79,16 @@ branch.
 
 ### Changed
 
+- **The `VariableIndexDynamicAverage` and `Swings` twins follow the
+  project's replacements.** The project replaced Nautilus's two by name
+  (`src/indicators/vidya.py`, `src/indicators/swings.py`), so the twins now
+  transcribe those. VIDYA is seeded with the price on the bar it turns ready
+  rather than climbing from 0. Swings holds `initialized` back until `period`
+  bars, where Nautilus's turned ready on its first swing high and low, and
+  reads `length` and `duration` from the swing state. The per-bar work is one
+  branch more in each, so a sweep keeps the twin's speed. Each still has to
+  pass the project's probe (`twins._verdict`) before it is used; both pass
+  at every period that turns ready.
 - **`PortfolioSession.run_until(ts_ns)` exposes event-aware incremental
   replay.** It applies scheduled items strictly before the boundary, returns
   after the first event-producing batch, and leaves same-timestamp siblings
