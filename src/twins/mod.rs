@@ -16,8 +16,10 @@
 //! compiler built the Cython (a multiply-add fused on one architecture and
 //! not another) is the one thing a transcription cannot see.
 
+mod candles;
 mod nautilus;
 mod project;
+mod talib;
 mod talipp;
 mod window;
 
@@ -229,6 +231,8 @@ pub struct Series {
 pub fn build(kind: &str, params: &Params) -> Result<Box<dyn Twin>, Declined> {
     let twin = nautilus::build(kind, params)
         .or_else(|| project::build(kind, params))
+        .or_else(|| talib::build(kind, params))
+        .or_else(|| candles::build(kind, params))
         .or_else(|| talipp::build(kind, params))
         .unwrap_or_else(|| Err(Declined::new(format!("{kind} has no twin"))))?;
     params.finish()?;

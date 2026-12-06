@@ -107,6 +107,27 @@ branch.
   glibc 2.35; its outputs come from C's `sin`, as `math.sin`'s do. The
   twins walk at 48 and 97 ns a bar, where the windowed indicators took 18
   and 152 us, and MAMA's walks at 45.
+- **The project's windowed TA-Lib indicators have twins** (`twins/talib.rs`):
+  `MoneyFlowIndex`, `TriangularMovingAverage`, `AccelerationBands`,
+  `IntradayMomentumIndex` and `UltimateOscillator`. Each runs TA-Lib's
+  single-value form over its newest `lookback + 1` bars, so a twin keeps
+  each bar's terms and sums the window's afresh in TA-Lib's order (TRIMA's
+  numerator built as its first output's is). TA-Lib's arm64 build fuses no
+  multiply-add in these functions but ULTOSC's two by 4 and by 2, which
+  round the same fused or not, so the twins hold on both architectures.
+  They walk at about 60 ns a bar at the library's lengths, where the
+  indicators took about 2 us.
+- **`CandlestickPatterns` has a twin** (`twins/candles.rs`) that calls the
+  TA-Lib the host process loaded: each named `CDL*` function on each bar's
+  window, as the indicator calls it through `talib.stream`, with
+  `talib.stream`'s default penetrations. A transcription would have to
+  match how TA-Lib's compiler fused multiply-adds, which on arm64 it does
+  in 21 of the 61 patterns; calling the same binary is exact by
+  construction. The library is found in `/proc/self/maps` and taken with
+  `RTLD_NOLOAD`, so only one `talib` has loaded and initialised is used,
+  and only TA-Lib 0.6.4, whose signatures are written here; elsewhere the
+  twin declines. One pattern walks at 30 ns a bar and all 61 at 1.5 us,
+  where the indicator took 2 and 34 us. Adds `libc` on Linux.
 - **`PortfolioSession.run_until(ts_ns)` exposes event-aware incremental
   replay.** It applies scheduled items strictly before the boundary, returns
   after the first event-producing batch, and leaves same-timestamp siblings

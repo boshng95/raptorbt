@@ -37,6 +37,10 @@ clarabel = "0.11"
 num-bigint = "0.4"
 num-traits = "0.2"
 
+# The candlestick twin calls the TA-Lib the host process loaded (dlopen).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = "0.5"
 approx = "0.5"
