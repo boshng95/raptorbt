@@ -134,6 +134,17 @@ branch.
   Keltner and Pressure already ran on. Another `ma_type`, or `use_previous`,
   reaches the binding as a value it refuses, and is walked. 18 ns a bar,
   where the indicator took 1.5 us (3 us through the engine's walk).
+- **The Nautilus twins hold on arm64.** The engine's arm64 build of
+  nautilus_trader is compiled by GCC, which contracts a product into the sum
+  that consumes it there (`fmadd`/`fmsub`); its disassembly shows nine such
+  sums the twins read: the EMA and Wilder step, AMA's two,
+  `fast_std_with_mean`'s, Bollinger's and Keltner's bands, and
+  `LinearRegression`'s divisor and both numerators. The twins now round them
+  once on aarch64 (`c_madd`, `c_msub`) and as before elsewhere, so the 21
+  probe cases that declined on the arm64 nodes -- everything over an EMA
+  (RSI, MACD, DEMA, CMO, DM, KVO, RVI, Pressure, Keltner, and the engine's
+  MACD histogram, Schaff and signal lines) plus Bollinger, AMA and linear
+  regression -- hold there too. x86 is unchanged.
 - **`PortfolioSession.run_until(ts_ns)` exposes event-aware incremental
   replay.** It applies scheduled items strictly before the boundary, returns
   after the first event-producing batch, and leaves same-timestamp siblings

@@ -12,6 +12,37 @@ use super::window::Window;
 use super::{div, first_max, first_min, Bar, Declined, Params, Step, Twin};
 use crate::metrics::exact::{np_sum, py_sum};
 
+/// `a * b + c` as the Cython's C compiler built it here.
+///
+/// GCC contracts a product into the addition that consumes it wherever the
+/// target has a fused multiply-add (`-ffp-contract=fast`, its default outside
+/// ISO C). aarch64's base ISA has one, so the engine's arm64 build of
+/// nautilus_trader rounds such a sum once (`fmadd`); x86-64's baseline has
+/// none, and the published wheel rounds the product and the sum apart. The
+/// sums contracted were read off the arm64 build's disassembly: the EMA and
+/// Wilder step, AMA's two, `fast_std_with_mean`'s, Bollinger's and Keltner's
+/// bands, and `LinearRegression`'s divisor and numerators. Each twin is still
+/// probed against its indicator on the host, so a build contracted elsewhere
+/// declines rather than reads one bit apart.
+#[inline]
+fn c_madd(a: f64, b: f64, c: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// `c - a * b`, contracted as `c_madd` is (`fmsub`).
+#[inline]
+fn c_msub(a: f64, b: f64, c: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") {
+        (-a).mul_add(b, c)
+    } else {
+        c - a * b
+    }
+}
+
 /// `fast_mean` (`nautilus_trader.core.stats`): a C loop from 0.0.
 fn fast_mean(values: &[f64]) -> f64 {
     if values.is_empty() {
@@ -32,7 +63,7 @@ fn fast_std_with_mean(values: &[f64], mean: f64) -> f64 {
     let mut total = 0.0;
     for &value in values {
         let v = value - mean;
-        total += v * v;
+        total = c_madd(v, v, total);
     }
     (total / values.len() as f64).sqrt()
 }
@@ -155,7 +186,7 @@ impl Ema {
         if !self.count.has_inputs {
             self.value = value;
         }
-        self.value = self.alpha * value + ((1.0 - self.alpha) * self.value);
+        self.value = c_madd(self.alpha, value, (1.0 - self.alpha) * self.value);
         self.count.increment();
     }
 
@@ -416,10 +447,10 @@ impl Twin for Ama {
         }
         self.efficiency_ratio.update(value);
         let prior = self.value;
-        let root = self.efficiency_ratio.value * self.alpha_diff + self.alpha_slow;
+        let root = c_madd(self.efficiency_ratio.value, self.alpha_diff, self.alpha_slow);
         // `pow(root, 2)`, which the C compiler folds to a product.
         let sc = root * root;
-        self.value = prior + sc * (value - prior);
+        self.value = c_madd(sc, value - prior, prior);
         self.count.increment();
         Ok(())
     }
@@ -1352,9 +1383,9 @@ impl Twin for Bollinger {
             self.initialized = true;
         }
         let std = fast_std_with_mean(self.prices.as_slice(), self.ma.value);
-        self.upper = self.ma.value + (self.k * std);
+        self.upper = c_madd(self.k, std, self.ma.value);
         self.middle = self.ma.value;
-        self.lower = self.ma.value - (self.k * std);
+        self.lower = c_msub(self.k, std, self.ma.value);
         Ok(())
     }
 
@@ -1429,9 +1460,9 @@ impl Twin for Keltner {
         let typical_price = (bar.high + bar.low + bar.close) / 3.0;
         self.ma.update(typical_price);
         self.atr.update(bar.high, bar.low, bar.close);
-        self.upper = self.ma.value + (self.atr.value * self.k_multiplier);
+        self.upper = c_madd(self.atr.value, self.k_multiplier, self.ma.value);
         self.middle = self.ma.value;
-        self.lower = self.ma.value - (self.atr.value * self.k_multiplier);
+        self.lower = c_msub(self.atr.value, self.k_multiplier, self.ma.value);
         if !self.initialized && self.ma.count.initialized {
             self.initialized = true;
         }
@@ -1666,7 +1697,9 @@ impl Twin for LinearRegression {
         let period = self.period as f64;
         let x_sum = 0.5 * period * (self.period + 1) as f64;
         let x2_sum = x_sum * (2 * self.period + 1) as f64 / 3.0;
-        let divisor = period * x2_sum - x_sum * x_sum;
+        // Each difference of products is the product's sum with the other
+        // product negated (`fnmul`), which the arm64 build contracts.
+        let divisor = c_madd(period, x2_sum, -(x_sum * x_sum));
         // The builtin `sum` of numpy scalars adds them in turn, from 0.
         let y = self.inputs.as_slice();
         let mut y_sum = 0.0;
@@ -1675,8 +1708,8 @@ impl Twin for LinearRegression {
             y_sum += value;
             xy_sum += (i + 1) as f64 * value;
         }
-        self.slope = div(period * xy_sum - x_sum * y_sum, divisor)?;
-        self.intercept = div(y_sum * x2_sum - x_sum * xy_sum, divisor)?;
+        self.slope = div(c_madd(period, xy_sum, -(x_sum * y_sum)), divisor)?;
+        self.intercept = div(c_madd(y_sum, x2_sum, -(x_sum * xy_sum)), divisor)?;
         let last = y[y.len() - 1];
         let residual = self.slope * period + self.intercept - last;
         self.value = residual + last;
@@ -2025,6 +2058,18 @@ mod tests {
         // Newest first: [3, 5, 5, 1] -> argmax 1, the newer of the two fives.
         assert_eq!(Aroon::bars_since(&[1.0, 5.0, 5.0, 3.0], |x, best| x > best), 1.0);
         assert_eq!(Aroon::bars_since(&[1.0, 5.0, 5.0, 3.0], |x, best| x < best), 3.0);
+    }
+
+    #[test]
+    fn a_contracted_sum_rounds_once_only_on_aarch64() {
+        // 0.1 * 10.0 rounds to exactly 1.0; fused, the exact product's
+        // 5.55e-17 above 1.0 survives the subtraction.
+        let fused = 0.1f64.mul_add(10.0, -1.0);
+        let apart = 0.1f64 * 10.0 - 1.0;
+        assert_ne!(fused, apart);
+        let expected = if cfg!(target_arch = "aarch64") { fused } else { apart };
+        assert_eq!(c_madd(0.1, 10.0, -1.0), expected);
+        assert_eq!(c_msub(-0.1, 10.0, -1.0), expected);
     }
 
     #[test]
