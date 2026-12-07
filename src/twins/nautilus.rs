@@ -1264,7 +1264,8 @@ impl Twin for Swings {
     }
 }
 
-/// `AverageTrueRange` with `use_previous=True`, inside Keltner and Pressure.
+/// `AverageTrueRange` with `use_previous=True`: on its own (`AtrTwin`), and
+/// inside Keltner and Pressure.
 struct Atr {
     ma: Average,
     value_floor: f64,
@@ -1304,6 +1305,30 @@ impl Atr {
                 self.initialized = true;
             }
         }
+    }
+}
+
+/// `AverageTrueRange` itself, on its default `SIMPLE` average: the ATR behind
+/// the library's stop and take-profit exits. Another `ma_type`, or
+/// `use_previous`, reaches the binding as a value it refuses, and is walked.
+struct AtrTwin(Atr);
+
+impl Twin for AtrTwin {
+    fn update(&mut self, bar: &Bar) -> Step {
+        self.0.update(bar.high, bar.low, bar.close);
+        Ok(())
+    }
+
+    fn initialized(&self) -> bool {
+        self.0.initialized
+    }
+
+    fn names(&self) -> &'static [&'static str] {
+        VALUE
+    }
+
+    fn read(&self, out: &mut [f64]) {
+        out[0] = self.0.value;
     }
 }
 
@@ -1909,6 +1934,13 @@ pub(super) fn build(kind: &str, params: &Params) -> Option<Result<Box<dyn Twin>,
                 lower: 0.0,
             })
         }),
+        "AverageTrueRange" => (|| {
+            let period = params.period("period")?;
+            let value_floor = params.float_or("value_floor", 0.0)?;
+            // `Condition.not_negative`, which a NaN floor passes.
+            require(value_floor >= 0.0 || value_floor.is_nan(), "value_floor is negative")?;
+            boxed(AtrTwin(Atr::new(Average::simple(period), value_floor)))
+        })(),
         "KeltnerChannel" => (|| {
             let period = params.period("period")?;
             boxed(Keltner {
@@ -1993,6 +2025,20 @@ mod tests {
         // Newest first: [3, 5, 5, 1] -> argmax 1, the newer of the two fives.
         assert_eq!(Aroon::bars_since(&[1.0, 5.0, 5.0, 3.0], |x, best| x > best), 1.0);
         assert_eq!(Aroon::bars_since(&[1.0, 5.0, 5.0, 3.0], |x, best| x < best), 3.0);
+    }
+
+    #[test]
+    fn the_atr_starts_on_its_first_range_and_holds_its_floor() {
+        let mut atr = Atr::new(Average::simple(2), 0.0);
+        // The first bar's previous close is its own: high - low.
+        atr.update(11.0, 9.0, 10.0);
+        assert!(!atr.initialized && atr.value == 2.0);
+        // max(10, 13) - min(12, 10) = 3; the mean of [2, 3].
+        atr.update(13.0, 12.0, 12.5);
+        assert!(atr.initialized && atr.value == 2.5);
+        let mut floored = Atr::new(Average::simple(1), 5.0);
+        floored.update(11.0, 9.0, 10.0);
+        assert_eq!(floored.value, 5.0);
     }
 
     #[test]

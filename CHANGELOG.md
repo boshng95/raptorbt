@@ -128,6 +128,12 @@ branch.
   and only TA-Lib 0.6.4, whose signatures are written here; elsewhere the
   twin declines. One pattern walks at 30 ns a bar and all 61 at 1.5 us,
   where the indicator took 2 and 34 us. Adds `libc` on Linux.
+- **`AverageTrueRange` has a twin** (`twins/nautilus.rs`): Nautilus's ATR on
+  its default `SIMPLE` average, a `value_floor` included -- the ATR behind
+  the engine's stop and take-profit exits -- through the `Atr` state machine
+  Keltner and Pressure already ran on. Another `ma_type`, or `use_previous`,
+  reaches the binding as a value it refuses, and is walked. 18 ns a bar,
+  where the indicator took 1.5 us (3 us through the engine's walk).
 - **`PortfolioSession.run_until(ts_ns)` exposes event-aware incremental
   replay.** It applies scheduled items strictly before the boundary, returns
   after the first event-producing batch, and leaves same-timestamp siblings
