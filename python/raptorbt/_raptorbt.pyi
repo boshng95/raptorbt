@@ -1157,6 +1157,9 @@ class MoneyModel:
         increment: str,
         increment_precision: int,
         price_precision: int,
+        # The most the venue takes in one order: a spend that would buy more
+        # buys this much (from LEAN_REPLAY_VERSION 15).
+        max_quantity: str | None = None,
     ) -> None: ...
     def sized(self, cash: float, close: float, reference: float) -> float | None: ...
     def snap(self, reference: float, buy: bool) -> float | None: ...

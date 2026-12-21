@@ -508,6 +508,9 @@ pub(crate) struct Cost {
     minimum: Dec,
     per_share: Dec,
     max_pct: Dec,
+    /// The most lots one order holds (the venue's maximum quantity, floored
+    /// onto the lot grid); none where the venue names no maximum.
+    most_lots: Option<i128>,
 }
 
 impl Cost {
@@ -585,6 +588,10 @@ impl Cost {
     /// `TradeCost` interpolates and bisects, this brackets from a guess. Its
     /// probes are at most `floor(cash / (price * lot)) + 1` lots, and the
     /// cost there fitting `Decimal`'s digits means every probe's does.
+    ///
+    /// Never more than the venue takes in one order (`most_lots`): cash
+    /// that would buy more buys that many, where an order for more would be
+    /// refused whole.
     fn affordable_quantity(&self, cash: f64, price: f64) -> Option<Dec> {
         self.affordable_quantity_at(cash, Dec::of(price)?)
     }
@@ -601,6 +608,10 @@ impl Cost {
             return None;
         }
         self.buy_cost(self.lots(most + 1)?, p)?;
+        let most = match self.most_lots {
+            Some(top) if top < most => top.max(0),
+            _ => most,
+        };
         if most == 0 {
             return Some(Dec::ZERO);
         }
@@ -883,7 +894,7 @@ impl PyMoneyModel {
     #[pyo3(signature = (
         *, sizer, percent, budget, quantity, lot, cash_precision, taker_fee, minimum,
         per_share, max_pct, limit_entries, market_markup, buffer, tiers, increment,
-        increment_precision, price_precision,
+        increment_precision, price_precision, max_quantity=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -904,6 +915,7 @@ impl PyMoneyModel {
         increment: &str,
         increment_precision: usize,
         price_precision: i32,
+        max_quantity: Option<&str>,
     ) -> PyResult<Self> {
         let lots = decimal("quantity", quantity)?;
         let sizer = match sizer {
@@ -934,6 +946,18 @@ impl PyMoneyModel {
         if increment.c <= 0 {
             return Err(PyValueError::new_err("increment must be positive"));
         }
+        let most_lots = match max_quantity {
+            None => None,
+            Some(text) => {
+                let most = decimal("max_quantity", text)?;
+                if most.c <= 0 {
+                    return Err(PyValueError::new_err("max_quantity must be positive"));
+                }
+                Some(most.floor_div(lot).ok_or_else(|| {
+                    PyValueError::new_err("max_quantity is out of range for the lot")
+                })?)
+            }
+        };
         Ok(Self {
             sizer,
             cost: Cost {
@@ -943,6 +967,7 @@ impl PyMoneyModel {
                 minimum: decimal("minimum", minimum)?,
                 per_share: decimal("per_share", per_share)?,
                 max_pct: decimal("max_pct", max_pct)?,
+                most_lots,
             },
             grid: Grid { buffer, tiers, increment, increment_precision, price_precision },
             limit_entries,
@@ -1187,6 +1212,7 @@ mod tests {
             minimum: dec("1.00"),
             per_share: dec("0.005"),
             max_pct: dec("0.01"),
+            most_lots: None,
         }
     }
 
@@ -1218,6 +1244,26 @@ mod tests {
             let next = units.add(cost.lot).unwrap();
             assert!(!fits(next), "{cash} at {price}");
         }
+    }
+
+    #[test]
+    fn affordable_quantity_is_at_most_the_venues_largest_order() {
+        // Cash that buys more than one order holds buys the largest order.
+        let capped = Cost { most_lots: Some(900), ..us_cost() };
+        let free = us_cost();
+        for (cash, price) in [(1_000_000.0, 3.21), (10_000.0, 187.43), (5.0, 2.0)] {
+            let all = free.affordable_quantity(cash, price).unwrap();
+            let got = capped.affordable_quantity(cash, price).unwrap();
+            let top = dec("900");
+            let want = if all.compare(top).unwrap() == Ordering::Greater { top } else { all };
+            assert_eq!(got.compare(want).unwrap(), Ordering::Equal, "{cash} at {price}");
+        }
+        // On a lot grid the maximum is floored onto it; under a lot, nothing.
+        let lots = Cost { lot: dec("0.1"), most_lots: Some(25), ..us_cost() };
+        let got = lots.affordable_quantity(1_000_000.0, 3.21).unwrap();
+        assert_eq!(got.compare(dec("2.5")).unwrap(), Ordering::Equal);
+        let none = Cost { most_lots: Some(0), ..us_cost() };
+        assert_eq!(none.affordable_quantity(1_000_000.0, 3.21).unwrap().c, 0);
     }
 
     #[test]

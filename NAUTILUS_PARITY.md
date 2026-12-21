@@ -33,6 +33,11 @@ where a stated one is simply a more accurate reading of the same arithmetic.
    above the instrument's declared limit. `None` remains unlimited. This
    reproduces the existing Nautilus constraint which, for example, rejects a
    23,750-unit ADA order against a 9,000-unit maximum.
+   An entry the money model sizes never asks for more: `MoneyModel`'s
+   `max_quantity` stops a spending sizer at the venue's largest order, as
+   `TradeCost.affordable_quantity` does, so cash that buys more than one
+   order holds buys that order (`LEAN_REPLAY_VERSION` 15). The rejection is
+   left for a quantity the caller fixed.
 6. A percentage fee is evaluated as one correctly-rounded `price * size *
    rate` product rather than left to right. Rounding the notional before
    applying the rate can miss the correctly-rounded value of the true product

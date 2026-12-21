@@ -116,8 +116,11 @@ fn _raptorbt(py: Python<'_>, m: &PyModule) -> PyResult<()> {
     // does. 13: one within the drift is waited on until a bar's range fills
     // it, as there. 14: an entry an event decided from flat is read as held
     // by the later events of its instant without risk exits too, as the rule
-    // session reads it from its `VERSION` 8.
-    m.add("LEAN_REPLAY_VERSION", 14_u32)?;
+    // session reads it from its `VERSION` 8. 15: an entry the money model
+    // sizes holds at most the venue's largest order (`MoneyModel`'s
+    // `max_quantity`), where cash that bought more had its order refused
+    // whole.
+    m.add("LEAN_REPLAY_VERSION", 15_u32)?;
     m.add_function(wrap_pyfunction!(python::strategy_bindings::resolve_atr_period, m)?)?;
 
     // Register the canonical report of a replay and its exact-arithmetic probes

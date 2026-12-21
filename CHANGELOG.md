@@ -12,6 +12,14 @@ branch.
 
 ### Fixed
 
+- **An entry is sized to at most the venue's largest order.** A balance
+  that bought more than one order holds -- a compounding account on a cheap
+  coin: Binance takes 900,000 ADA -- had every entry rejected whole
+  (`max_quantity`), so rules that went on signalling traded nothing and a
+  year read 0%. `MoneyModel` takes the instrument's `max_quantity` and a
+  spending sizer stops at it, as the project's `TradeCost` does, in the
+  lean replay, the rule session and the portfolio replay alike. The
+  rejection stands for a fixed quantity above it. `LEAN_REPLAY_VERSION` 15.
 - **One close at a time.** A long's risk exit -- a stop, a target, a time
   exit -- that acted while a close of the position was already being worked
   sent a second close beside it: a market close behind the rules' own on
