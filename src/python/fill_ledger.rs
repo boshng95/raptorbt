@@ -24,7 +24,7 @@
 
 use numpy::PyArray1;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use super::money::{fixed, round_to};
 use crate::lean::replay::WHOLE_SHARES;
@@ -115,6 +115,11 @@ pub(crate) struct OrderRecord {
     pub decided_ns: i64,
     pub arrived_on_ns: i64,
     pub policies_after_fill: bool,
+    /// Why the order was sent, as the project's `TradeReason` spells it
+    /// (`stops::policies::REASON_ENTRY`, a `PolicyExit`'s reason, ...): what
+    /// its fills are labelled with. A close's re-offers carry the reason its
+    /// first order named.
+    pub reason: &'static str,
 }
 
 /// `_OrderTerms.stamp`: the decision's time on the bar the order arrived
@@ -701,21 +706,26 @@ impl Ledger {
             .map(|entry| match *entry {
                 Entry::Submit(index) => {
                     let order = &self.orders[index as usize];
-                    (
-                        "submit",
-                        order.client_id.as_str(),
-                        side_name(py, order.buy),
-                        type_name(py, order.market),
-                        tif_name(py, order.time_in_force),
-                        order.units,
-                        order.limit_price,
-                        order.expire_ns,
-                        order.reduce_only,
-                        order.decided_ns,
-                        order.arrived_on_ns,
-                        order.policies_after_fill,
+                    // Thirteen fields: one more than a Rust tuple converts.
+                    PyTuple::new(
+                        py,
+                        [
+                            "submit".into_py(py),
+                            order.client_id.as_str().into_py(py),
+                            side_name(py, order.buy).into_py(py),
+                            type_name(py, order.market).into_py(py),
+                            tif_name(py, order.time_in_force).into_py(py),
+                            order.units.into_py(py),
+                            order.limit_price.into_py(py),
+                            order.expire_ns.into_py(py),
+                            order.reduce_only.into_py(py),
+                            order.decided_ns.into_py(py),
+                            order.arrived_on_ns.into_py(py),
+                            order.policies_after_fill.into_py(py),
+                            reason_name(py, order.reason).into_py(py),
+                        ],
                     )
-                        .into_py(py)
+                    .into_py(py)
                 }
                 Entry::Fill(index) => {
                     let fill = &self.fills[index as usize];
@@ -774,6 +784,11 @@ fn type_name(py: Python<'_>, market: bool) -> &PyString {
 
 fn tif_name<'py>(py: Python<'py>, time_in_force: &str) -> &'py PyString {
     PyString::intern(py, time_in_force)
+}
+
+/// Why an order was sent, interned as its side is: one object a reason.
+fn reason_name<'py>(py: Python<'py>, reason: &str) -> &'py PyString {
+    PyString::intern(py, reason)
 }
 
 /// One `order_fills_report` row, before it is spelled.
@@ -931,7 +946,7 @@ impl PyReplayLedger {
 
     /// Per order, as its `OrderTicket` holds it: `(client_order_id, side,
     /// order_type, time_in_force, quantity, price, expire_time_ns,
-    /// is_reduce_only, ts_init)`.
+    /// is_reduce_only, ts_init, reason)`.
     #[allow(clippy::type_complexity)]
     fn orders(
         &mut self,
@@ -946,6 +961,7 @@ impl PyReplayLedger {
         Option<i64>,
         bool,
         i64,
+        Py<PyString>,
     )> {
         (0..self.ledger.orders.len() as u32)
             .map(|index| {
@@ -961,6 +977,7 @@ impl PyReplayLedger {
                     order.expire_ns,
                     order.reduce_only,
                     order.decided_ns,
+                    reason_name(py, order.reason).into(),
                 )
             })
             .collect()
@@ -1039,6 +1056,7 @@ impl PyReplayLedger {
         let mut is_reduce_only: Vec<bool> = Vec::with_capacity(n);
         let mut ts_init: Vec<i64> = Vec::with_capacity(n);
         let mut ts_last: Vec<i64> = Vec::with_capacity(n);
+        let mut reason: Vec<&'static str> = Vec::with_capacity(n);
         for row in &rows {
             let [order_client_id, order_side, kind, time_in_force] =
                 self.order_names(py, row.order);
@@ -1069,6 +1087,7 @@ impl PyReplayLedger {
             is_reduce_only.push(order.reduce_only);
             ts_init.push(order.decided_ns);
             ts_last.push(row.ts_last);
+            reason.push(order.reason);
         }
         let columns = PyDict::new(py);
         columns.set_item("client_order_id", client_id)?;
@@ -1089,6 +1108,8 @@ impl PyReplayLedger {
         columns.set_item("is_reduce_only", PyArray1::from_vec(py, is_reduce_only))?;
         columns.set_item("ts_init", PyArray1::from_vec(py, ts_init))?;
         columns.set_item("ts_last", PyArray1::from_vec(py, ts_last))?;
+        // Why each order was sent, which the caller writes as the order's tag.
+        columns.set_item("reason", reason)?;
         Ok(Some(columns))
     }
 }
@@ -1130,6 +1151,7 @@ mod tests {
             decided_ns: 5,
             arrived_on_ns: 7,
             policies_after_fill: false,
+            reason: "entry",
         }
     }
 

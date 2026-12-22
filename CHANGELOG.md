@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Where the 0.12.1 option-margin work met the Nautilus-parity work on this
 branch.
 
+### Added
+
+- **A replayed order says why it was sent.** `KernelSession.replay_rules`'
+  log and `ReplayLedger` named an order's side, type and size and not its
+  reason, so a fill of the native lane could not say whether a stop, a
+  take-profit, the time exit or the rules closed it. A `submit` entry now
+  ends with `reason`, `ReplayLedger.orders()` rows too, and `report()` has
+  a `reason` column: `entry`, `signal`, a risk policy's own name
+  (`PolicyExit::reason`) or `loan_cover`. A close is one intent worked
+  until flat, so its re-offers keep the reason its first order named, as
+  the project's `StrategyBase._order_tags` keeps it. No fill, price or
+  quantity changes.
+
 ### Fixed
 
 - **An entry is sized to at most the venue's largest order.** A balance

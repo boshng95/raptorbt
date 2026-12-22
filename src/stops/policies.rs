@@ -42,6 +42,14 @@ impl PolicyExit {
     }
 }
 
+/// What an order that opens exposure is labelled with: the project's
+/// `TradeReason.ENTRY`.
+pub const REASON_ENTRY: &str = "entry";
+/// The rules' own close: `TradeReason.SIGNAL`.
+pub const REASON_SIGNAL: &str = "signal";
+/// A short covered because its loan ended: `TradeReason.LOAN_COVER`.
+pub const REASON_LOAN_COVER: &str = "loan_cover";
+
 /// `NativeOrderStyle`: how an exit is ordered. `Default` is the venue's
 /// configured close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

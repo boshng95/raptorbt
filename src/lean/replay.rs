@@ -28,7 +28,9 @@ use crate::python::fill_ledger::{money, or_zero, BookTerms, EndStatus, Ledger, O
 use crate::python::money::PyMoneyModel;
 use crate::python::replay_session::{Resting, Venue};
 use crate::python::rule_session::{money_as_double, QuietParams};
-use crate::stops::policies::{Account, OrderStyle};
+use crate::stops::policies::{
+    Account, OrderStyle, PolicyExit, REASON_ENTRY, REASON_LOAN_COVER, REASON_SIGNAL,
+};
 
 /// What the cells on one resampled stream of a market share, checked once
 /// against it: the bars `on_bar` is due on and the stream's dispatches.
@@ -170,6 +172,9 @@ struct Replay<'a> {
 
     // `SignalReplay`'s own state, under its own names.
     working_entry: bool,
+    /// `_close_reason`: why the close being worked was sent, which every
+    /// order continuing it carries. `None` while no close is open.
+    close_reason: Option<&'static str>,
     /// The ledger index of each order the kernel holds, by kernel id, and
     /// whether it buys.
     orders: Vec<(u32, bool)>,
@@ -318,6 +323,7 @@ pub(crate) fn replay(
         shorts: cell.shorts,
         resting: cell.resting,
         working_entry: false,
+        close_reason: None,
         orders: Vec::new(),
         pending_target: None,
         target_bars: 0,
@@ -1087,7 +1093,7 @@ impl Replay<'_> {
     fn retry_stale_exit(&mut self, at: usize) -> Result<(), Declined> {
         self.close_retries += 1;
         let reference = self.m.close[at];
-        if !self.submit_exit(at, reference, None, OrderStyle::Default)? {
+        if !self.submit_exit(at, reference, None, OrderStyle::Default, None)? {
             return Err(Declined("a resting exit's retry could not be sent"));
         }
         self.pending_reference = reference;
@@ -1168,6 +1174,8 @@ impl Replay<'_> {
             return Ok(());
         };
         let (target_side, style) = (target.side, target.style);
+        // What a risk check's close is labelled with; the rules' own names none.
+        let reason = if risk_exit { target.policy.map(PolicyExit::reason) } else { None };
         let (has_position, net_position) = self.k.net_position();
         let held = if has_position { net_position } else { 0.0 };
         let mut held_side = side_of(held);
@@ -1190,11 +1198,12 @@ impl Replay<'_> {
                 // stands (`_supersede_pending_signed_target`). No replay here
                 // reverses, so this is the original's shape kept whole. Every
                 // other close supersedes what is out, below.
-                if self.submit_exit(i, reference, None, style)? {
+                if self.submit_exit(i, reference, None, style, reason)? {
                     self.pending_reference = reference;
                 }
                 return Ok(());
             }
+            let previous_reason = self.close_reason;
             let previous = (
                 self.pending_target,
                 self.pending_reference,
@@ -1210,7 +1219,7 @@ impl Replay<'_> {
             self.retarget(Some(0.0));
             self.exit_gated = false;
             let preceded = match preceding {
-                Some(at) => self.submit_exit(i, at, None, OrderStyle::Default)?,
+                Some(at) => self.submit_exit(i, at, None, OrderStyle::Default, None)?,
                 None => false,
             };
             if preceded && self.shorts.is_none() {
@@ -1224,7 +1233,7 @@ impl Replay<'_> {
                 self.pending_order_style = OrderStyle::Default;
                 return Ok(());
             }
-            if self.submit_exit(i, reference, None, style)? || preceded {
+            if self.submit_exit(i, reference, None, style, reason)? || preceded {
                 return Ok(());
             }
             if risk_exit && self.exit_gated {
@@ -1254,6 +1263,7 @@ impl Replay<'_> {
                     self.target_bar_ts,
                     self.short_attempts,
                 ) = previous;
+                self.close_reason = previous_reason;
             }
             return Ok(());
         }
@@ -1302,6 +1312,7 @@ impl Replay<'_> {
         reference: f64,
         units: Option<f64>,
         style: OrderStyle,
+        reason: Option<&'static str>,
     ) -> Result<bool, Declined> {
         let decided_ns = self.m.ts[i];
         let (_, net_position) = self.k.net_position();
@@ -1317,6 +1328,10 @@ impl Replay<'_> {
         if units <= 0.0 || !self.tradeable(units, reference) {
             return Ok(false);
         }
+        // `_order_tags`: a close is one intent worked until the book is flat.
+        // Its first order names the reason, the rules' own close where none
+        // is given, and every order that continues it keeps that one.
+        let reason = *self.close_reason.get_or_insert(reason.unwrap_or(REASON_SIGNAL));
         if self.gate.is_some_and(|gate| !gate[i]) {
             // Past instrument preflight, which is as far as a close gets in
             // `create_order` before `submit_order` meets the shut venue.
@@ -1343,7 +1358,7 @@ impl Replay<'_> {
         } else {
             Tif::Day
         };
-        self.submit(buy, units, (!market).then_some(limit_price), tif, true, decided_ns)?;
+        self.submit(buy, units, (!market).then_some(limit_price), tif, true, decided_ns, reason)?;
         self.last_exit_ts = decided_ns;
         self.last_submit_ts = decided_ns;
         self.working_orders += 1;
@@ -1406,10 +1421,20 @@ impl Replay<'_> {
         } else {
             Tif::Day
         };
-        self.submit(long, units, (!market).then_some(limit_price), tif, false, decided_ns)?;
+        self.submit(
+            long,
+            units,
+            (!market).then_some(limit_price),
+            tif,
+            false,
+            decided_ns,
+            REASON_ENTRY,
+        )?;
         if durable_short {
             self.short_attempts += 1;
         }
+        // An order that opens forgets the last close (`_order_tags`).
+        self.close_reason = None;
         self.working_entry = true;
         self.last_submit_ts = decided_ns;
         self.working_orders += 1;
@@ -1447,6 +1472,7 @@ impl Replay<'_> {
     }
 
     /// `Strategy.submit_order` and the `_OrderTerms` recorded beside it.
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
         buy: bool,
@@ -1455,6 +1481,7 @@ impl Replay<'_> {
         tif: Tif,
         reduce_only: bool,
         decided_ns: i64,
+        reason: &'static str,
     ) -> Result<(), Declined> {
         if limit.is_some_and(|price| price <= 0.0) {
             return Err(Declined("a limit price that is not positive"));
@@ -1482,6 +1509,7 @@ impl Replay<'_> {
             // No target asks the risk policies after a fill any more (one step
             // per instant): every order's terms say so.
             policies_after_fill: false,
+            reason,
         });
         self.commands.push(Submit { ledger_index, buy, units, limit, tif, reduce_only });
         Ok(())
@@ -1492,6 +1520,10 @@ impl Replay<'_> {
     fn retarget(&mut self, target: Option<f64>) {
         if target != self.pending_target {
             self.short_attempts = 0;
+        }
+        if target.is_none() {
+            // Nothing is being worked any more: the next close names its own.
+            self.close_reason = None;
         }
         self.pending_target = target;
     }
@@ -1530,7 +1562,7 @@ impl Replay<'_> {
             if !reduce {
                 return Ok(false);
             }
-            let submitted = self.submit_exit(i, reference, None, self.pending_order_style)?;
+            let submitted = self.submit_exit(i, reference, None, self.pending_order_style, None)?;
             if submitted {
                 self.pending_reference = reference;
             }
@@ -1545,6 +1577,7 @@ impl Replay<'_> {
                 reference,
                 Some(held.abs() - target.abs()),
                 self.pending_order_style,
+                None,
             )?;
             if submitted {
                 self.pending_reference = reference;
@@ -1752,6 +1785,7 @@ impl Replay<'_> {
             return Ok(());
         }
         let reference = self.m.close[i];
+        let previous_reason = self.close_reason;
         let previous = (
             self.pending_target,
             self.pending_reference,
@@ -1772,7 +1806,9 @@ impl Replay<'_> {
             self.target_bar_ts = -1;
         }
         self.exit_gated = false;
-        if self.submit_exit(i, reference, None, OrderStyle::Default)? || !latches || self.exit_gated
+        if self.submit_exit(i, reference, None, OrderStyle::Default, Some(REASON_LOAN_COVER))?
+            || !latches
+            || self.exit_gated
         {
             return Ok(());
         }
@@ -1790,6 +1826,7 @@ impl Replay<'_> {
             self.target_bar_ts,
             self.short_attempts,
         ) = previous;
+        self.close_reason = previous_reason;
         Ok(())
     }
 

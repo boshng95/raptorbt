@@ -1183,11 +1183,11 @@ class ReplayLedger:
         self,
     ) -> tuple[_I64, _I64, _F64, _F64, _F64, _F64, _F64, _F64, _Bool]: ...
     # Per order: (client_order_id, side, order_type, time_in_force,
-    # quantity, price, expire_time_ns, is_reduce_only, ts_init).
+    # quantity, price, expire_time_ns, is_reduce_only, ts_init, reason).
     def orders(
         self,
     ) -> list[
-        tuple[str, str, str, str, float, float | None, int | None, bool, int]
+        tuple[str, str, str, str, float, float | None, int | None, bool, int, str]
     ]: ...
     # Per fill: (venue_order_id, trade_id).
     def fill_ids(self) -> list[tuple[str, str]]: ...
@@ -1425,7 +1425,9 @@ class KernelSession:
     # minimum notional, lowest close, order id tag, first order seq, max
     # actions per timestamp). Returns what the strategy booked, in order:
     # ("submit", client_id, side, order_type, time_in_force, quantity, price,
-    # expire_ns, reduce_only, decided_ns, arrived_on_ns, policies_after_fill),
+    # expire_ns, reduce_only, decided_ns, arrived_on_ns, policies_after_fill,
+    # reason -- why the order was sent: "entry", "signal", a risk policy's
+    # name or "loan_cover"; a close's re-offers keep its first order's),
     # ("fill", client_id, now_ns, order_id, size, price, leaves,
     # gross_realized, commission) and ("end", client_id, status, now_ns).
     # Raises ReplayDeclined where the strategy would take a branch the replay
